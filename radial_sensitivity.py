@@ -12,7 +12,7 @@ from functools import cache, lru_cache
 
 import mpmath as mp
 import numpy as np
-from scipy.integrate import quad_vec
+from scipy.integrate import quad, quad_vec
 from scipy.optimize import minimize, minimize_scalar
 
 
@@ -147,6 +147,247 @@ def full_norm_sq(gamma, alpha=-1 / 2, delta=0, tail_cutoff=2**10, prec=mp.mp.pre
     return mp.power(2, 2 * delta) / mp.pi * (smooth + singular + tail)
 
 
+def _dirichlet_kernel_sq(angle, count):
+    """Return ``|sum_{j=0}^{count-1} exp(2j*i*angle)|^2`` stably."""
+    denominator = mp.sin(angle)
+    if abs(denominator) < mp.mpf('1e-25'):
+        return mp.mpf(count)**2
+    return (mp.sin(count * angle) / denominator)**2
+
+
+def multi_full_norm_sq(
+    gamma,
+    alpha=-1 / 2,
+    delta=0,
+    count=1,
+    separation=1,
+    tail_cutoff=2**10,
+    method="direct",
+    endpoint_cutoff=None,
+):
+    """Compute the full squared sensitivity under b-min separation.
+
+    ``count`` is the number of participating contributions and ``separation``
+    is the minimum spacing ``b``.  The generating function is multiplied by
+
+        P(z) = 1 + z**b + ... + z**((count - 1) * b).
+
+    The endpoint tail uses ``count**2`` times the ordinary tail.  Indeed, after
+    theta = exp(-s), the Dirichlet factor is
+
+        |P(exp(i theta))|**2 = count**2 + O(count**2*b**2*exp(-2*s)).
+
+    The smooth and transformed integrals retain the same endpoint-stable split
+    as :func:`full_norm_sq`.  For very large ``count * separation``, callers
+    should split the smooth integral into subintervals resolving the cosine
+    oscillations; the default is intended for moderate participation counts.
+    """
+    if method == "fourier":
+        return multi_full_norm_sq_fourier(
+            gamma,
+            alpha=alpha,
+            delta=delta,
+            count=count,
+            separation=separation,
+            tail_cutoff=tail_cutoff,
+            endpoint_cutoff=endpoint_cutoff,
+        )
+    if method != "direct":
+        raise ValueError("method must be 'direct' or 'fourier'")
+
+    if int(count) != count or count < 1:
+        raise ValueError("count must be a positive integer")
+    if int(separation) != separation or separation < 1:
+        raise ValueError("separation must be a positive integer")
+    count = int(count)
+    separation = int(separation)
+
+    gamma = mp.mpf(gamma)
+    delta = mp.mpf(delta)
+    alpha = mp.mpf(alpha)
+    tail_cutoff = mp.mpf(tail_cutoff)
+    if alpha != -mp.mpf('0.5'):
+        raise NotImplementedError(
+            "multi_full_norm_sq currently implements alpha = -1/2 only")
+    if gamma > -mp.mpf('0.5'):
+        return mp.inf
+    if gamma == -mp.mpf('0.5') and delta >= -mp.mpf('0.5'):
+        return mp.inf
+    if tail_cutoff <= -mp.log(mp.pi / 3):
+        raise ValueError("tail_cutoff is too small")
+
+    def smooth_integrand(omega):
+        I1 = 2 * mp.cos(omega)
+        I2 = mp.log(I1)**2 + omega**2
+        I3 = mp.mpf('0.25') * mp.log(I2)**2
+        I4 = mp.atan2(-omega, mp.log(I1)) + 2 * omega
+        base = 2 * I1**(-1) * I2**gamma * (I3 + I4**2)**delta
+        angle = separation * (mp.pi / 2 - omega)
+        return base * _dirichlet_kernel_sq(angle, count)
+
+    def singular_integrand(s):
+        theta = mp.exp(-s)
+        lam = -mp.log(2 * mp.sin(theta / 2))
+        omega = (mp.pi - theta) / 2
+        L = lam**2 + omega**2
+        angle = mp.atan2(omega, lam) - theta
+        loglog_term = mp.mpf('0.25') * mp.log(L)**2 + angle**2
+        base = (theta / (2 * mp.sin(theta / 2)) * L**gamma *
+                loglog_term**delta)
+        return base * _dirichlet_kernel_sq(separation * theta / 2, count)
+
+    smooth = mp.quad(smooth_integrand, [0, mp.pi / 3])
+    s0 = -mp.log(mp.pi / 3)
+    points = [s0]
+    point = mp.mpf(2)
+    while point < tail_cutoff:
+        if point > s0:
+            points.append(point)
+        point *= 2
+    points.append(tail_cutoff)
+    singular = mp.quad(singular_integrand, points)
+
+    if gamma < -mp.mpf('0.5'):
+        rate = -(1 + 2 * gamma)
+        shape = 1 + 2 * delta
+        lower = rate * mp.log(tail_cutoff)
+        tail = mp.gammainc(shape, lower, mp.inf) / rate**shape
+    else:
+        tail = (mp.log(tail_cutoff)**(1 + 2 * delta) /
+                (-1 - 2 * delta))
+
+    return (mp.power(2, 2 * delta) / mp.pi *
+            (smooth + singular + count**2 * tail))
+
+
+def multi_full_norm_sq_fourier(
+    gamma,
+    alpha=-1 / 2,
+    delta=0,
+    count=1,
+    separation=1,
+    tail_cutoff=2**10,
+    endpoint_cutoff=None,
+):
+    """Fourier-resolved multi-participation norm.
+
+    The direct implementation integrates the highly oscillatory factor
+
+        |1 + z**b + ... + z**((k - 1) b)|**2
+
+    as part of the full integrand.  For large ``count * separation`` this
+    can miss the narrow peaks of the Dirichlet kernel.  Here we use
+
+        Q(theta) = k + 2 sum((k-r) cos(r b theta))
+
+    and write the norm as ``k**2 * full_norm + correction``.  The correction
+    uses oscillatory quadrature on a smooth envelope.  Near the singular
+    endpoint Q tends to k**2, so the ordinary endpoint-stable tail can be
+    reused; ``endpoint_cutoff`` controls how far into that tail the explicit
+    correction is integrated.
+
+    The oscillatory quadrature is performed in double precision.  The
+    underlying endpoint-stable base norm is still evaluated by
+    :func:`full_norm_sq` at the active mpmath precision.
+    """
+    if int(count) != count or count < 1:
+        raise ValueError("count must be a positive integer")
+    if int(separation) != separation or separation < 1:
+        raise ValueError("separation must be a positive integer")
+    count = int(count)
+    separation = int(separation)
+
+    gamma = float(gamma)
+    delta = float(delta)
+    alpha = float(alpha)
+    tail_cutoff = float(tail_cutoff)
+    if alpha != -0.5:
+        raise NotImplementedError(
+            "multi_full_norm_sq_fourier currently implements alpha = -1/2 only")
+    if gamma > -0.5 or (gamma == -0.5 and delta >= -0.5):
+        return mp.inf
+    s0 = -math.log(math.pi / 3)
+    if tail_cutoff <= s0:
+        raise ValueError("tail_cutoff is too small")
+
+    if endpoint_cutoff is None:
+        # Once count * separation * exp(-s) is small, Q differs from k**2
+        # only by a rapidly decaying correction.  Leave a generous margin
+        # beyond that transition while avoiding unnecessarily tiny doubles.
+        endpoint_cutoff = max(16.0,
+                              math.log(max(2, count * separation)) + 8.0)
+        endpoint_cutoff = min(endpoint_cutoff, tail_cutoff)
+    endpoint_cutoff = float(endpoint_cutoff)
+    if endpoint_cutoff <= s0:
+        raise ValueError("endpoint_cutoff is too small")
+
+    theta_max = math.pi / 3
+    theta_min = math.exp(-endpoint_cutoff)
+    epsabs = 1e-11
+    epsrel = 2e-9
+    limit = 500
+
+    def smooth_envelope(omega):
+        I1 = 2 * math.cos(omega)
+        I2 = math.log(I1) ** 2 + omega ** 2
+        I3 = 0.25 * math.log(I2) ** 2
+        I4 = math.atan2(-omega, math.log(I1)) + 2 * omega
+        return 2 * I1 ** (-1) * I2 ** gamma * (I3 + I4 ** 2) ** delta
+
+    def singular_envelope(theta):
+        # The s-integrand from full_norm_sq, converted using ds = -dtheta/theta.
+        theta = max(theta, 1e-300)
+        lam = -math.log(2 * math.sin(theta / 2))
+        omega = (math.pi - theta) / 2
+        L = lam ** 2 + omega ** 2
+        angle = math.atan2(omega, lam) - theta
+        loglog_term = 0.25 * math.log(L) ** 2 + angle ** 2
+        return (1 / (2 * math.sin(theta / 2)) * L ** gamma *
+                loglog_term ** delta)
+
+    def plain(func, lower, upper):
+        return quad(func, lower, upper, epsabs=epsabs, epsrel=epsrel,
+                    limit=limit)[0]
+
+    smooth_mass = plain(smooth_envelope, 0, theta_max)
+    singular_mass = plain(singular_envelope, theta_min, theta_max)
+
+    # Q - k**2 = (k-k**2) + 2 sum_r (k-r) cos(r b theta).
+    correction = (count - count ** 2) * (smooth_mass + singular_mass)
+    for r in range(1, count):
+        coefficient = 2 * (count - r)
+
+        # In the smooth omega coordinate the phase is
+        # cos(r*b*pi - 2*r*b*omega).
+        frequency = 2 * r * separation
+        phase = frequency * math.pi / 2
+        smooth_cos = quad(
+            smooth_envelope, 0, theta_max, weight="cos",
+            wvar=frequency, epsabs=epsabs, epsrel=epsrel,
+            limit=limit)[0]
+        smooth_sin = quad(
+            smooth_envelope, 0, theta_max, weight="sin",
+            wvar=frequency, epsabs=epsabs, epsrel=epsrel,
+            limit=limit)[0]
+        correction += coefficient * (
+            math.cos(phase) * smooth_cos + math.sin(phase) * smooth_sin)
+
+        # In the singular theta coordinate the phase is simply r*b*theta.
+        singular_cos = quad(
+            singular_envelope, theta_min, theta_max, weight="cos",
+            wvar=r * separation, epsabs=epsabs, epsrel=epsrel,
+            limit=limit)[0]
+        correction += coefficient * singular_cos
+
+    base = full_norm_sq(
+        gamma, alpha=alpha, delta=delta,
+        tail_cutoff=tail_cutoff, prec=mp.mp.prec)
+    if mp.isinf(base):
+        return base
+    prefactor = 2 ** (2 * delta) / math.pi
+    return mp.mpf(count ** 2) * base + mp.mpf(prefactor * correction)
+
+
 def damped_norm_sq(r, gamma, alpha=-1 / 2, delta=0):
     """
     Compute the exponentially damped squared coefficient sum
@@ -194,6 +435,54 @@ def damped_norm_sq(r, gamma, alpha=-1 / 2, delta=0):
     return mp.quad(integrand, [0, mp.pi / 3, mp.pi]) / mp.pi
 
 
+def multi_damped_norm_sq(
+    r,
+    gamma,
+    alpha=-1 / 2,
+    delta=0,
+    count=1,
+    separation=1,
+):
+    """Damped squared norm after multiplying by a participation polynomial.
+
+    This is the transform needed for a finite-horizon radial upper bound:
+    coefficients are damped by ``r**n``, so the participation polynomial is
+    evaluated at ``r * exp(i*theta)`` rather than on the unit circle.
+    """
+    if int(count) != count or count < 1:
+        raise ValueError("count must be a positive integer")
+    if int(separation) != separation or separation < 1:
+        raise ValueError("separation must be a positive integer")
+    count = int(count)
+    separation = int(separation)
+    if count == 1:
+        return damped_norm_sq(r, gamma, alpha=alpha, delta=delta)
+
+    r = mp.mpf(r)
+    if not 0 < r < 1:
+        raise ValueError("r must lie strictly between 0 and 1")
+    alpha, gamma, delta = map(mp.mpf, (alpha, gamma, delta))
+    if alpha != -mp.mpf('0.5'):
+        raise NotImplementedError(
+            "multi_damped_norm_sq currently implements alpha = -1/2 only")
+
+    def integrand(theta):
+        z = r * _unit_circle(theta, mp.mp.prec)
+        one_minus_z = 1 - z
+        value = mp.power(mp.fabs(one_minus_z), 2 * alpha)
+        if gamma != 0 or delta != 0:
+            A = -mp.log(one_minus_z) / z
+            if gamma != 0:
+                value *= mp.power(mp.fabs(A), 2 * gamma)
+            if delta != 0:
+                B = 2 * mp.log(A) / z
+                value *= mp.power(mp.fabs(B), 2 * delta)
+        participation = sum(z**(j * separation) for j in range(count))
+        return value * abs(participation)**2
+
+    return mp.quad(integrand, [0, mp.pi / 3, mp.pi]) / mp.pi
+
+
 def finite_upper_bound(N, r, gamma, alpha=-1 / 2, delta=0):
     """
     Compute the radial upper bound
@@ -209,6 +498,29 @@ def finite_upper_bound(N, r, gamma, alpha=-1 / 2, delta=0):
     r = mp.mpf(r)
     return mp.power(r, -2 * N) * damped_norm_sq(
         r, gamma, alpha=alpha, delta=delta)
+
+
+def multi_finite_upper_bound(
+    N,
+    r,
+    gamma,
+    alpha=-1 / 2,
+    delta=0,
+    count=1,
+    separation=1,
+):
+    """Radial finite-horizon upper bound with multi-participation."""
+    if N < 0:
+        raise ValueError("N must be nonnegative")
+    r = mp.mpf(r)
+    return mp.power(r, -2 * N) * multi_damped_norm_sq(
+        r,
+        gamma,
+        alpha=alpha,
+        delta=delta,
+        count=count,
+        separation=separation,
+    )
 
 
 @cache
@@ -284,6 +596,31 @@ def log_finite_upper_bound(N, s, gamma, alpha=-1 / 2, delta=0):
     r = mp.exp(-s)
     return (2 * N * s +
             mp.log(damped_norm_sq(r, gamma, alpha=alpha, delta=delta)))
+
+
+def log_multi_finite_upper_bound(
+    N,
+    s,
+    gamma,
+    alpha=-1 / 2,
+    delta=0,
+    count=1,
+    separation=1,
+):
+    """Logarithm of the multi-participation radial upper bound."""
+    if N < 0:
+        raise ValueError("N must be nonnegative")
+    s = mp.mpf(s)
+    if s <= 0:
+        raise ValueError("s must be positive")
+    return (2 * N * s + mp.log(multi_damped_norm_sq(
+        mp.exp(-s),
+        gamma,
+        alpha=alpha,
+        delta=delta,
+        count=count,
+        separation=separation,
+    )))
 
 
 def product_log_upper_bound(
