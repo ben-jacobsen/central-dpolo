@@ -50,3 +50,40 @@ def test_sqrt_partial_sum_matches_explicit_coefficients():
         1 - 0.5 / np.arange(1, count))))
     expected = np.sum(coefficients**2)
     assert np.isclose(float(rs.partial_sum(count - 1, 0)), expected, rtol=2e-6)
+
+
+def test_sqrt_weighted_partial_sum_matches_explicit_coefficients():
+    count = 2**16
+    coefficients = np.concatenate(([1.0], np.cumprod(
+        1 - 0.5 / np.arange(1, count))))
+    weights = count - np.arange(count)
+    expected = np.sum(weights * coefficients**2)
+    actual = rs.weighted_partial_sum(count - 1, 0, degree=24)
+    assert np.isclose(float(actual), expected, rtol=2e-6)
+
+
+def test_multi_partial_sum_matches_explicit_participation_prefix():
+    count, separation, horizon = 3, 2, 64
+    coefficients = np.concatenate(([1.0], np.cumprod(
+        1 - 0.5 / np.arange(1, horizon + 1))))
+    participation = np.zeros((count - 1) * separation + 1)
+    participation[::separation] = 1
+    expected = np.sum(np.convolve(coefficients, participation)[:horizon]**2)
+    actual = rs.multi_partial_sum(
+        horizon - 1, 0, count=count, separation=separation, degree=24)
+    assert np.isclose(float(actual), expected, rtol=3e-5)
+
+
+@pytest.mark.parametrize('gamma,delta,count,rtol', [
+    (-0.7, 0, 33, 3e-5),
+    (-0.51, 0.51, 33, 3e-5),
+])
+def test_weighted_partial_sum_matches_nontrivial_coefficients(
+        gamma, delta, count, rtol):
+    coefficients = sa.exact_convolution(
+        count, gamma=gamma, alpha=-0.5, delta=delta)
+    weights = count - np.arange(count)
+    expected = np.sum(weights * coefficients**2)
+    actual = rs.weighted_partial_sum(
+        count - 1, gamma, alpha=-0.5, delta=delta, degree=24)
+    assert np.isclose(float(actual), expected, rtol=rtol)

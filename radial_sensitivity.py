@@ -164,6 +164,9 @@ def multi_full_norm_sq(
     tail_cutoff=2**10,
     method="direct",
     endpoint_cutoff=None,
+    backend="scipy",
+    flint_dps=50,
+    gauss_order=16,
 ):
     """Compute the full squared sensitivity under b-min separation.
 
@@ -179,8 +182,8 @@ def multi_full_norm_sq(
 
     The smooth and transformed integrals retain the same endpoint-stable split
     as :func:`full_norm_sq`.  For very large ``count * separation``, callers
-    should split the smooth integral into subintervals resolving the cosine
-    oscillations; the default is intended for moderate participation counts.
+    can request the Fourier-resolved backend with ``method='fourier'``.
+    The default direct method is intended for moderate participation counts.
     """
     if method == "fourier":
         return multi_full_norm_sq_fourier(
@@ -191,6 +194,9 @@ def multi_full_norm_sq(
             separation=separation,
             tail_cutoff=tail_cutoff,
             endpoint_cutoff=endpoint_cutoff,
+            backend=backend,
+            flint_dps=flint_dps,
+            gauss_order=gauss_order,
         )
     if method != "direct":
         raise ValueError("method must be 'direct' or 'fourier'")
@@ -268,6 +274,9 @@ def multi_full_norm_sq_fourier(
     separation=1,
     tail_cutoff=2**10,
     endpoint_cutoff=None,
+    backend="scipy",
+    flint_dps=50,
+    gauss_order=16,
 ):
     """Fourier-resolved multi-participation norm.
 
@@ -286,10 +295,28 @@ def multi_full_norm_sq_fourier(
     reused; ``endpoint_cutoff`` controls how far into that tail the explicit
     correction is integrated.
 
-    The oscillatory quadrature is performed in double precision.  The
-    underlying endpoint-stable base norm is still evaluated by
+    The default ``backend='scipy'`` uses fast double-precision weighted
+    quadrature.  ``backend='flint'`` uses arbitrary-precision Arb arithmetic
+    and composite Gauss--Legendre quadrature for validation and high-accuracy
+    calculations.
+    The underlying endpoint-stable base norm is evaluated by
     :func:`full_norm_sq` at the active mpmath precision.
     """
+    if backend == "flint":
+        return multi_full_norm_sq_fourier_flint(
+            gamma,
+            alpha=alpha,
+            delta=delta,
+            count=count,
+            separation=separation,
+            tail_cutoff=tail_cutoff,
+            endpoint_cutoff=endpoint_cutoff,
+            flint_dps=flint_dps,
+            gauss_order=gauss_order,
+        )
+    if backend != "scipy":
+        raise ValueError("backend must be 'scipy' or 'flint'")
+
     if int(count) != count or count < 1:
         raise ValueError("count must be a positive integer")
     if int(separation) != separation or separation < 1:
@@ -386,6 +413,162 @@ def multi_full_norm_sq_fourier(
         return base
     prefactor = 2 ** (2 * delta) / math.pi
     return mp.mpf(count ** 2) * base + mp.mpf(prefactor * correction)
+
+
+def multi_full_norm_sq_fourier_flint(
+    gamma,
+    alpha=-1 / 2,
+    delta=0,
+    count=1,
+    separation=1,
+    tail_cutoff=2**10,
+    endpoint_cutoff=None,
+    flint_dps=50,
+    gauss_order=16,
+):
+    """Arbitrary-precision Fourier correction using python-flint.
+
+    Unlike the SciPy backend, this path evaluates the oscillatory correction
+    with Arb arithmetic.  Composite Gauss--Legendre quadrature uses cells no
+    wider than half a period of the highest Fourier mode.  The participation
+    factor is evaluated as a Dirichlet-kernel ratio inside each cell; Arb's
+    interval arithmetic and a local series near its removable zeros avoid the
+    cancellation that occurs in ordinary floating-point evaluation.
+
+    This deliberately favors reliability over speed.  The number of cells is
+    proportional to the largest oscillation frequency, so this backend is
+    intended primarily for validation and high-accuracy calculations.
+    """
+    try:
+        from flint import arb, ctx as flint_ctx
+    except ImportError as exc:  # pragma: no cover - depends on environment
+        raise ImportError(
+            "python-flint is required for backend='flint'") from exc
+
+    if int(count) != count or count < 1:
+        raise ValueError("count must be a positive integer")
+    if int(separation) != separation or separation < 1:
+        raise ValueError("separation must be a positive integer")
+    if int(gauss_order) != gauss_order or gauss_order < 2:
+        raise ValueError("gauss_order must be an integer at least 2")
+    count = int(count)
+    separation = int(separation)
+
+    gamma = float(gamma)
+    delta = float(delta)
+    alpha = float(alpha)
+    tail_cutoff = float(tail_cutoff)
+    if alpha != -0.5:
+        raise NotImplementedError(
+            "multi_full_norm_sq_fourier_flint currently implements "
+            "alpha = -1/2 only")
+    if gamma > -0.5 or (gamma == -0.5 and delta >= -0.5):
+        return mp.inf
+    s0 = -math.log(math.pi / 3)
+    if tail_cutoff <= s0:
+        raise ValueError("tail_cutoff is too small")
+
+    if endpoint_cutoff is None:
+        endpoint_cutoff = min(
+            tail_cutoff,
+            max(16.0, math.log(max(2, count * separation)) + 8.0),
+        )
+    endpoint_cutoff = float(endpoint_cutoff)
+    if endpoint_cutoff <= s0:
+        raise ValueError("endpoint_cutoff is too small")
+
+    old_prec = flint_ctx.prec
+    flint_ctx.dps = int(flint_dps)
+    try:
+        pi = arb.pi()
+        zero = arb(0)
+        half = arb("0.5")
+        quarter = arb("0.25")
+        gamma_arb = arb(str(gamma))
+        delta_arb = arb(str(delta))
+        theta_max = pi / 3
+        theta_min = arb(str(math.exp(-endpoint_cutoff)))
+
+        nodes = [arb.legendre_p_root(gauss_order, j, weight=True)
+                 for j in range(gauss_order)]
+
+        def envelope_smooth(omega):
+            I1 = 2 * omega.cos()
+            I2 = I1.log() ** 2 + omega ** 2
+            I3 = quarter * I2.log() ** 2
+            I4 = arb.atan2(-omega, I1.log()) + 2 * omega
+            return 2 / I1 * I2 ** gamma_arb * (I3 + I4 ** 2) ** delta_arb
+
+        def envelope_singular(theta):
+            lam = -(2 * (theta / 2).sin()).log()
+            omega = (pi - theta) / 2
+            L = lam ** 2 + omega ** 2
+            angle = arb.atan2(omega, lam) - theta
+            loglog_term = quarter * L.log() ** 2 + angle ** 2
+            return (1 / (2 * (theta / 2).sin()) * L ** gamma_arb *
+                    loglog_term ** delta_arb)
+
+        def kernel_correction(angle):
+            # Q = (sin(k x) / sin(x))**2, with x understood modulo pi.
+            # Reduce near removable zeros before taking the ratio.
+            nearest = round(float(angle) / math.pi)
+            local = angle - nearest * pi
+            if abs(float(local)) < 1e-8:
+                return (-arb(count * count * (count * count - 1)) /
+                        3 * local ** 2)
+            ratio = (count * local).sin() / local.sin()
+            return ratio ** 2 - count * count
+
+        def integrate(function, lower, upper, max_frequency):
+            width = float(upper - lower)
+            cells = max(1, int(math.ceil(max_frequency * width / math.pi)))
+            lower = arb(lower)
+            upper = arb(upper)
+            step = (upper - lower) / cells
+            total = zero
+            for index in range(cells):
+                left = lower + index * step
+                right = left + step
+                midpoint = (left + right) * half
+                radius = (right - left) * half
+                subtotal = zero
+                for node, weight in nodes:
+                    subtotal += weight * function(midpoint + radius * node)
+                total += radius * subtotal
+            return total
+
+        smooth_correction = integrate(
+            lambda omega: envelope_smooth(omega) *
+            kernel_correction(separation * (pi / 2 - omega)),
+            zero,
+            theta_max,
+            2 * (count - 1) * separation,
+        )
+        singular_correction = integrate(
+            lambda theta: envelope_singular(theta) *
+            kernel_correction(separation * theta / 2),
+            theta_min,
+            theta_max,
+            (count - 1) * separation,
+        )
+        correction = smooth_correction + singular_correction
+
+        base = full_norm_sq(
+            gamma,
+            alpha=alpha,
+            delta=delta,
+            tail_cutoff=tail_cutoff,
+            prec=mp.mp.prec,
+        )
+        if mp.isinf(base):
+            return base
+
+        correction_text = correction.str(flint_dps, radius=False)
+        correction_mp = mp.mpf(correction_text)
+        prefactor = mp.power(2, 2 * delta) / mp.pi
+        return mp.mpf(count * count) * base + prefactor * correction_mp
+    finally:
+        flint_ctx.prec = old_prec
 
 
 def damped_norm_sq(r, gamma, alpha=-1 / 2, delta=0):
@@ -566,6 +749,117 @@ def partial_sum(N, gamma, alpha=-1 / 2, delta=0, degree=None, prec=mp.mp.prec):
             return _sqrt_damped_norm_sq(-mp.expm1(-q)) / q
         r = mp.exp(-q / 2)
         return damped_norm_sq(r, gamma, alpha=alpha, delta=delta) / q
+
+    kwargs = {"method": "stehfest"}
+    if degree is not None:
+        kwargs["degree"] = degree
+    return mp.invertlaplace(transform, x, **kwargs)
+
+
+@cache
+def multi_partial_sum(
+    N,
+    gamma,
+    alpha=-1 / 2,
+    delta=0,
+    count=1,
+    separation=1,
+    degree=None,
+    prec=mp.mp.prec,
+):
+    """Recover a finite squared coefficient sum with participation shifts.
+
+    If ``a_n`` are the coefficients of ``f`` and
+
+        g(z) = f(z) (1 + z**separation + ... + z**((count - 1) * separation)),
+
+    this returns ``sum_{n <= N} [z^n]g(z)^2``.  The damped norm of ``g`` is
+    the Laplace transform needed by the same step-function inversion used in
+    :func:`partial_sum`.  This avoids materializing the coefficient prefix,
+    which is useful for finite-horizon square-root sensitivities at very large
+    horizons.
+    """
+    if N < 0:
+        raise ValueError("N must be nonnegative")
+    if int(count) != count or count < 1:
+        raise ValueError("count must be a positive integer")
+    if int(separation) != separation or separation < 1:
+        raise ValueError("separation must be a positive integer")
+    if degree is not None and (degree <= 0 or degree % 2):
+        raise ValueError("Stehfest degree must be a positive even integer")
+
+    count = int(count)
+    separation = int(separation)
+    x = mp.mpf(N) + mp.mpf("0.5")
+
+    def transform(q):
+        r = mp.exp(-q / 2)
+        if count == 1 and alpha == -0.5 and gamma == 0 and delta == 0:
+            numerator = _sqrt_damped_norm_sq(-mp.expm1(-q))
+        else:
+            numerator = multi_damped_norm_sq(
+                r,
+                gamma,
+                alpha=alpha,
+                delta=delta,
+                count=count,
+                separation=separation,
+            )
+        return numerator / q
+
+    kwargs = {"method": "stehfest"}
+    if degree is not None:
+        kwargs["degree"] = degree
+    return mp.invertlaplace(transform, x, **kwargs)
+
+
+@cache
+def weighted_partial_sum(N, gamma, alpha=-1 / 2, delta=0, degree=None,
+                         prec=mp.mp.prec):
+    """
+    Recover the inclusive weighted squared coefficient sum
+
+        sum over 0 <= n <= N (N + 1 - n) ([z^n] f(z; gamma, delta))^2.
+
+    If ``a_n = [z^n] f`` and
+
+        Z(q) = sum_n a_n^2 exp(-q n),
+
+    then, writing ``A(z) = sum_n a_n^2 z^n``, the generating function of the
+    weighted sums is
+
+        sum_N W_N z^N = A(z) / (1 - z)^2.
+
+    Converting the discrete step sequence to a Laplace transform therefore
+    gives ``Z(q) / (q * (1 - exp(-q)))``.  As with ``partial_sum``, the
+    inverse is evaluated at ``N + 1/2`` so that it lands on the plateau for
+    the inclusive value through N.
+
+    This quantity is useful for cumulative RMSE: if ``a_n`` are the left
+    factor coefficients, then
+
+        RMSE(T)^2 = sensitivity^2 * weighted_partial_sum(T - 1) / T.
+
+    Equivalently, this is the sum of the inclusive partial sums through N;
+    the direct inverse transform avoids performing one inversion per prefix.
+
+    ``degree`` and ``prec`` have the same meaning as in ``partial_sum``.
+    """
+    if N < 0:
+        raise ValueError("N must be nonnegative")
+    if degree is not None and (degree <= 0 or degree % 2):
+        raise ValueError("Stehfest degree must be a positive even integer")
+
+    x = mp.mpf(N) + mp.mpf("0.5")
+
+    def transform(q):
+        denominator = q * (-mp.expm1(-q))
+        if alpha == -0.5 and gamma == 0 and delta == 0:
+            numerator = _sqrt_damped_norm_sq(-mp.expm1(-q))
+        else:
+            numerator = damped_norm_sq(
+                mp.exp(-q / 2), gamma, alpha=alpha, delta=delta)
+        return numerator / denominator
 
     kwargs = {"method": "stehfest"}
     if degree is not None:
